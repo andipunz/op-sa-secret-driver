@@ -150,6 +150,11 @@ func (r *Resolver) getClient(ctx context.Context) (sdkClient, error) {
 			r.tripBreaker()
 		}
 		err = wrap(fmt.Errorf("authenticating service account: %w", err), class)
+		if ctx.Err() != nil {
+			// The caller gave up; that says nothing about the next login.
+			r.lastAttempt = time.Time{}
+			return nil, err
+		}
 		r.lastAttemptOK, r.lastAuthErr = false, err
 		return nil, err
 	}

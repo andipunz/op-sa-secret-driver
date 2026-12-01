@@ -229,3 +229,25 @@ func TestVersionsStopAtRateLimit(t *testing.T) {
 		t.Fatalf("expected both to fail without requests, got %v, %v", errs, c.listCalls)
 	}
 }
+
+func TestCanceledLoginIsNotThrottled(t *testing.T) {
+	r, _ := newTestResolver("ops_token")
+	r.clientInterval = DefaultClientInterval
+	withClock(r)
+	calls := 0
+	r.newClient = func(ctx context.Context, _, _ string) (sdkClient, error) {
+		calls++
+		if calls == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return &fakeClient{results: []fakeResult{{value: "s3cr3t"}}}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.Resolve(ctx, "op://V/a/password"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if v, err := r.Resolve(context.Background(), "op://V/a/password"); err != nil || v != "s3cr3t" {
+		t.Fatalf("a canceled login must not block the next one, got %q, %v", v, err)
+	}
+}
