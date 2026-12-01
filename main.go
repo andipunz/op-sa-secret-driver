@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -50,6 +51,10 @@ func run() error {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	staleIfError, err := boolEnv("OP_STALE_IF_ERROR", true)
+	if err != nil {
+		return err
+	}
 	socket := envOr("PLUGIN_SOCKET", defaultSocket)
 
 	resolver := onepassword.NewResolver(tokenFn, version, log)
@@ -57,6 +62,7 @@ func run() error {
 		DefaultVault: strings.TrimSpace(os.Getenv("OP_DEFAULT_VAULT")),
 		CacheTTL:     cacheTTL,
 		Timeout:      timeout,
+		StaleIfError: staleIfError,
 	}, log)
 
 	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
@@ -93,7 +99,7 @@ func run() error {
 
 	initialToken, _ := tokenFn()
 	log.Info("1Password service account secret driver listening",
-		"version", version, "socket", socket, "cacheTTL", cacheTTL.String(), "tokenSet", initialToken != "")
+		"version", version, "socket", socket, "cacheTTL", cacheTTL.String(), "staleIfError", staleIfError, "tokenSet", initialToken != "")
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -136,6 +142,18 @@ func durationEnv(name string, def time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: invalid duration %q (examples: 0, 30s, 5m)", name, v)
 	}
 	return d, nil
+}
+
+func boolEnv(name string, def bool) (bool, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("%s: invalid boolean %q (use true or false)", name, v)
+	}
+	return b, nil
 }
 
 func envOr(name, def string) string {

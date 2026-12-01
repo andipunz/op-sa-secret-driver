@@ -31,7 +31,11 @@ func (r *Resolver) Versions(ctx context.Context, refs []string) (map[string]stri
 		return versions, errs
 	}
 
-	c, vaults, err := r.listVaults(ctx)
+	var vaults []op.VaultOverview
+	err := r.do(ctx, "list_vaults", func(c sdkClient) (err error) {
+		vaults, err = c.ListVaults(ctx)
+		return err
+	})
 	if err != nil {
 		for ref := range locs {
 			errs[ref] = err
@@ -52,7 +56,11 @@ func (r *Resolver) Versions(ctx context.Context, refs []string) (map[string]stri
 			continue
 		}
 		if !listed {
-			if list, err = c.ListItems(ctx, v.ID); err != nil {
+			err := r.do(ctx, "list_items", func(c sdkClient) (err error) {
+				list, err = c.ListItems(ctx, v.ID)
+				return err
+			})
+			if err != nil {
 				itemErrs[v.ID] = fmt.Errorf("listing items of vault %q: %w", l.vault, err)
 				errs[ref] = itemErrs[v.ID]
 				continue
@@ -67,30 +75,6 @@ func (r *Resolver) Versions(ctx context.Context, refs []string) (map[string]stri
 		versions[ref] = it.ID + "@" + it.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
 	return versions, errs
-}
-
-// listVaults lists the vaults the service account can see, retrying once
-// with a fresh client like Resolve does.
-func (r *Resolver) listVaults(ctx context.Context) (sdkClient, []op.VaultOverview, error) {
-	c, err := r.getClient(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	vaults, err := c.ListVaults(ctx)
-	if err == nil {
-		return c, vaults, nil
-	}
-	var rl *op.RateLimitExceededError
-	if errors.As(err, &rl) || ctx.Err() != nil {
-		return nil, nil, err
-	}
-	r.log.Warn("listing vaults failed, retrying with a fresh client", "err", err)
-	r.reset(c)
-	if c, err = r.getClient(ctx); err != nil {
-		return nil, nil, err
-	}
-	vaults, err = c.ListVaults(ctx)
-	return c, vaults, err
 }
 
 // splitReference returns the vault and item part of op://vault/item[/section]/field[?query].

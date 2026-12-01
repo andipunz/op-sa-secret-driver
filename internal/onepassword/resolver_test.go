@@ -64,6 +64,7 @@ func newTestResolver(token string, clients ...*fakeClient) (*Resolver, *[]string
 	var newClientCalls []string
 	i := 0
 	r := NewResolver(func() (string, error) { return token, nil }, "test", quietLogger())
+	r.clientInterval = 0 // tests that need the throttle set it
 	r.validate = func(context.Context, string) error { return nil }
 	r.newClient = func(_ context.Context, tok, _ string) (sdkClient, error) {
 		newClientCalls = append(newClientCalls, tok)
@@ -136,6 +137,7 @@ func TestResolveRetriesWithFreshClientAndRereadsToken(t *testing.T) {
 		return tok, nil
 	}, "test", quietLogger())
 	r.validate = func(context.Context, string) error { return nil }
+	r.clientInterval = 0
 
 	clients := []*fakeClient{failing, recovered}
 	call := 0

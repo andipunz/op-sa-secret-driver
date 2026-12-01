@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -46,11 +48,29 @@ type Response struct {
 	DoNotReuse bool   `json:",omitempty"`
 }
 
+// MetricsWriter is optionally implemented by a Resolver: it adds its own
+// counters to the plugin's /metrics output.
+type MetricsWriter interface {
+	WriteMetrics(w io.Writer)
+}
+
 // Options configures a Driver.
 type Options struct {
 	DefaultVault string
 	CacheTTL     time.Duration // 0 disables caching
 	Timeout      time.Duration // per-request timeout towards 1Password
+
+	// StaleIfError serves the last value resolved for a reference when
+	// resolving it again fails for a reason other than a permanent one
+	// (1Password rate-limited or unreachable). Never for reuse=false.
+	StaleIfError bool
+
+	// FailureBackoffMin and FailureBackoffMax bound how long a permanent
+	// failure (missing item, no access, ...) is remembered per reference
+	// before 1Password is asked again. The time doubles with every failure
+	// in a row. Defaults: 10s and 5m.
+	FailureBackoffMin time.Duration
+	FailureBackoffMax time.Duration
 }
 
 // Driver fulfils secret requests.
@@ -63,12 +83,37 @@ type Driver struct {
 	cache    map[string]cacheEntry
 	inflight map[string]*inflightCall
 	versions map[string]string // reference -> version last reported by Versions
+	failures map[string]*failure
+	stats    driverStats
 	now      func() time.Time
 }
 
+// cacheEntry is the last value resolved for a reference. It is fresh until
+// expires; after that, it is only used as a stale fallback (StaleIfError).
 type cacheEntry struct {
 	value   string
 	expires time.Time
+}
+
+// failure is a permanent error remembered for a reference, so a task that
+// keeps crash-looping on a missing item costs one lookup per backoff interval
+// instead of one per restart.
+type failure struct {
+	err     error
+	until   time.Time
+	backoff time.Duration
+}
+
+type driverStats struct {
+	stale, failureHits uint64
+}
+
+// isPermanent reports whether asking 1Password again soon won't help: the
+// resolver marks such errors (missing item, no access, ...) with a Permanent
+// method.
+func isPermanent(err error) bool {
+	var p interface{ Permanent() bool }
+	return errors.As(err, &p) && p.Permanent()
 }
 
 // inflightCall coalesces concurrent resolves of the same reference into one
@@ -86,6 +131,13 @@ func New(r Resolver, opts Options, log *slog.Logger) *Driver {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 30 * time.Second
 	}
+	if opts.FailureBackoffMin <= 0 {
+		opts.FailureBackoffMin = 10 * time.Second
+	}
+	if opts.FailureBackoffMax <= 0 {
+		opts.FailureBackoffMax = 5 * time.Minute
+	}
+	opts.FailureBackoffMax = max(opts.FailureBackoffMax, opts.FailureBackoffMin)
 	return &Driver{
 		resolver: r,
 		opts:     opts,
@@ -93,6 +145,7 @@ func New(r Resolver, opts Options, log *slog.Logger) *Driver {
 		cache:    map[string]cacheEntry{},
 		inflight: map[string]*inflightCall{},
 		versions: map[string]string{},
+		failures: map[string]*failure{},
 		now:      time.Now,
 	}
 }
@@ -108,7 +161,7 @@ func (d *Driver) Get(ctx context.Context, req Request) Response {
 	}
 	log = log.With("ref", spec.Reference)
 
-	value, cached, err := d.lookup(spec)
+	value, source, err := d.lookup(spec, log)
 	if err != nil {
 		log.Error("resolving secret failed", "err", err)
 		return Response{Err: "1password: " + err.Error()}
@@ -124,34 +177,52 @@ func (d *Driver) Get(ctx context.Context, req Request) Response {
 		out = dec
 	}
 
-	log.Info("secret resolved", "cached", cached, "bytes", len(out), "doNotReuse", spec.DoNotReuse)
+	log.Info("secret resolved", "source", source, "bytes", len(out), "doNotReuse", spec.DoNotReuse)
 	return Response{Value: out, DoNotReuse: spec.DoNotReuse}
 }
 
-func (d *Driver) lookup(spec Spec) (string, bool, error) {
+// lookup returns the value of spec.Reference and where it came from: "cache"
+// (fresh), "1password", or "stale" (the last value resolved, served because
+// 1Password couldn't be asked; see StaleIfError).
+func (d *Driver) lookup(spec Spec, log *slog.Logger) (string, string, error) {
+	ref := spec.Reference
 	// Never serve per-task secrets from cache: the caller explicitly asked for a fresh value.
 	useCache := d.opts.CacheTTL > 0 && !spec.DoNotReuse
+	useStale := d.opts.StaleIfError && !spec.DoNotReuse
 
 	if useCache {
 		d.mu.Lock()
-		e, ok := d.cache[spec.Reference]
+		e, ok := d.cache[ref]
 		d.mu.Unlock()
 		if ok && d.now().Before(e.expires) {
-			return e.value, true, nil
+			return e.value, "cache", nil
 		}
 	}
 
-	v, err := d.resolveShared(spec.Reference)
+	v, err := d.resolveShared(ref)
 	if err != nil {
-		return "", false, err
+		if !useStale || isPermanent(err) {
+			return "", "", err
+		}
+		d.mu.Lock()
+		e, ok := d.cache[ref]
+		if ok {
+			d.stats.stale++
+		}
+		d.mu.Unlock()
+		if !ok {
+			return "", "", err
+		}
+		log.Warn("served stale value, 1Password lookup failed", "err", err)
+		return e.value, "stale", nil
 	}
 
-	if useCache {
+	if useCache || useStale {
 		d.mu.Lock()
-		d.cache[spec.Reference] = cacheEntry{value: v, expires: d.now().Add(d.opts.CacheTTL)}
+		d.cache[ref] = cacheEntry{value: v, expires: d.now().Add(d.opts.CacheTTL)}
 		d.mu.Unlock()
 	}
-	return v, false, nil
+	return v, "1password", nil
 }
 
 // resolveShared resolves reference through d.resolver, coalescing concurrent
@@ -160,6 +231,13 @@ func (d *Driver) lookup(spec Spec) (string, bool, error) {
 // caller must not abort a fetch that other callers are waiting on.
 func (d *Driver) resolveShared(reference string) (string, error) {
 	d.mu.Lock()
+	if f, ok := d.failures[reference]; ok {
+		if wait := f.until.Sub(d.now()); wait > 0 {
+			d.stats.failureHits++
+			d.mu.Unlock()
+			return "", fmt.Errorf("%w (failed recently, not asking 1Password again for %s)", f.err, wait.Round(time.Second))
+		}
+	}
 	if c, ok := d.inflight[reference]; ok {
 		d.mu.Unlock()
 		<-c.done
@@ -175,10 +253,25 @@ func (d *Driver) resolveShared(reference string) (string, error) {
 
 	d.mu.Lock()
 	delete(d.inflight, reference)
+	d.recordResult(reference, c.err)
 	d.mu.Unlock()
 	close(c.done)
 
 	return c.value, c.err
+}
+
+// recordResult remembers a permanent failure with an exponential backoff,
+// and forgets it after a success or any other error. d.mu must be held.
+func (d *Driver) recordResult(reference string, err error) {
+	if err == nil || !isPermanent(err) {
+		delete(d.failures, reference)
+		return
+	}
+	backoff := d.opts.FailureBackoffMin
+	if f, ok := d.failures[reference]; ok {
+		backoff = min(2*f.backoff, d.opts.FailureBackoffMax)
+	}
+	d.failures[reference] = &failure{err: err, until: d.now().Add(backoff), backoff: backoff}
 }
 
 // VersionsSecret is one Docker secret in a VersionsRequest.
@@ -240,14 +333,43 @@ func (d *Driver) Versions(ctx context.Context, req VersionsRequest) VersionsResp
 			continue
 		}
 		version := versions[ref]
-		if prev, seen := d.versions[ref]; seen && prev != version {
-			delete(d.cache, ref)
+		prev, seen := d.versions[ref]
+		if seen && prev != version {
+			// Expire the cached value, keeping it only as a stale fallback.
+			if e, ok := d.cache[ref]; ok {
+				e.expires = time.Time{}
+				d.cache[ref] = e
+			}
 			d.log.Info("secret changed in 1Password", "ref", ref)
+		}
+		if !seen || prev != version {
+			// The item exists (now) or changed, which may fix a remembered failure.
+			delete(d.failures, ref)
 		}
 		d.versions[ref] = version
 		res.Versions[name] = version
 	}
 	return res
+}
+
+// WriteMetrics writes the driver's and the resolver's counters in the
+// Prometheus text format.
+func (d *Driver) WriteMetrics(w io.Writer) {
+	d.mu.Lock()
+	s, failing := d.stats, len(d.failures)
+	d.mu.Unlock()
+	fmt.Fprintln(w, "# HELP opsa_stale_served_total Values served stale because 1Password couldn't be asked.")
+	fmt.Fprintln(w, "# TYPE opsa_stale_served_total counter")
+	fmt.Fprintf(w, "opsa_stale_served_total %d\n", s.stale)
+	fmt.Fprintln(w, "# HELP opsa_failure_cache_hits_total Lookups answered from the failure cache without asking 1Password.")
+	fmt.Fprintln(w, "# TYPE opsa_failure_cache_hits_total counter")
+	fmt.Fprintf(w, "opsa_failure_cache_hits_total %d\n", s.failureHits)
+	fmt.Fprintln(w, "# HELP opsa_failing_references References in the failure cache (missing item, no access, ...).")
+	fmt.Fprintln(w, "# TYPE opsa_failing_references gauge")
+	fmt.Fprintf(w, "opsa_failing_references %d\n", failing)
+	if m, ok := d.resolver.(MetricsWriter); ok {
+		m.WriteMetrics(w)
+	}
 }
 
 // --- Docker plugin HTTP protocol -------------------------------------------
@@ -285,6 +407,10 @@ func (d *Driver) Handler() http.Handler {
 			status = http.StatusNotImplemented
 		}
 		writeJSON(w, status, res)
+	})
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		d.WriteMetrics(w)
 	})
 	return mux
 }

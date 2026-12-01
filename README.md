@@ -79,6 +79,7 @@ docker plugin enable ghcr.io/andipunz/op-sa-secret-driver:0.1.0
 | `OP_DEFAULT_VAULT` | – | Vault used when a secret has neither `ref` nor `vault` |
 | `OP_CACHE_TTL` | `0` | In-memory cache per reference (`60s`, `5m`, …); `0` = always fetch |
 | `OP_TIMEOUT` | `30s` | Timeout per 1Password request |
+| `OP_STALE_IF_ERROR` | `true` | When 1Password is rate-limited or unreachable, serve the last value resolved for a reference (kept in memory only) instead of failing. Never for `reuse=false`, and not when the item is gone or access was revoked. `false` fails instead |
 | `OP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARN`, `ERROR` |
 
 The plugin must be disabled to change settings: `docker plugin disable -f …`, then `set`, then `enable`.
@@ -136,11 +137,44 @@ Names containing `/` or `?` can't be composed from labels. Use IDs or a `ref` in
   With `OP_CACHE_TTL` set, wait for the TTL to expire first. Or let a tool do it for you
   via [`/SecretProvider.Versions`](#change-detection-secretproviderversions), e.g.
   [swarm-gitops](https://github.com/andipunz/swarm-gitops).
-- **Rate limits.** Service accounts have hourly and daily request quotas that depend on
-  your plan. Concurrent requests for the same reference (e.g. a service scaled to many
-  replicas scheduled at once) always share one 1Password call. Across separate bursts —
-  a redeploy, a rolling update — `OP_CACHE_TTL=60s` collapses those too. `reuse=false`
-  secrets are never cached, but concurrent requests for one are still coalesced.
+- **Rate limits.** Service accounts have [request quotas](https://www.1password.dev/service-accounts/rate-limits/)
+  that depend on your plan: per token per hour (1,000 reads on Teams, 10,000 on
+  Business), and per **day for the whole account**, shared by all its service accounts
+  (5,000 on Teams, 50,000 on Business). Concurrent requests for the same reference
+  (e.g. a service scaled to many replicas scheduled at once) always share one 1Password
+  call. Across separate bursts — a redeploy, a rolling update — `OP_CACHE_TTL=60s`
+  collapses those too. `reuse=false` secrets are never cached, but concurrent requests
+  for one are still coalesced. The plugin protects the quota on its own as well:
+  - Once 1Password reports a rate limit, the plugin sends **no** requests at all (also
+    no `/SecretProvider.Versions` polling) for 1 minute, doubling up to 15 minutes while
+    it keeps happening. Meanwhile, references resolved before are served from memory
+    (`OP_STALE_IF_ERROR`), and others fail right away.
+  - A permanent failure (item or vault not found, no access, invalid reference) is
+    remembered per reference for 10 seconds, doubling up to 5 minutes, and isn't retried
+    with a new session. A `/SecretProvider.Versions` poll that finds the item clears it,
+    otherwise a newly created item can take up to 5 minutes to be picked up on a manager
+    that saw it missing.
+  - The SDK session is replaced at most every 15 seconds, and only after failures that
+    may be an expired session or a rotated token.
+- **Restart loops.** Every start of a task resolves **all** of its secrets again. A
+  missing item combined with a `restart_policy` without `max_attempts` makes a task ask
+  for it every few seconds, forever. Give stacks that use the driver a limit and a delay,
+  and set `OP_CACHE_TTL` (e.g. `60s`):
+
+  ```yaml
+  deploy:
+    restart_policy:
+      condition: on-failure
+      delay: 30s
+      max_attempts: 5
+  ```
+- **Metrics.** `GET /metrics` on the plugin socket returns Prometheus counters of the
+  requests sent to 1Password and their errors by class (`permanent`, `rate_limited`,
+  `other`), the breaker state (`opsa_breaker_open`), stale values served and the
+  references currently failing, e.g. `curl -s --unix-socket
+  /run/docker/plugins/<plugin id>/op.sock http://plugin/metrics`. Alert on
+  `opsa_breaker_open` or a rising `opsa_onepassword_requests_total` before the quota runs
+  out.
 - **Debugging.** When resolution fails, `docker service ps` only shows
   `secret … not found`. The real reason (bad reference, missing vault access, token
   problems, rate limit) is in the daemon log on the manager, e.g.
@@ -240,7 +274,7 @@ package; make it public under the repo's *Packages* sidebar → package *Setting
 ## Protocol
 
 It implements `docker.secretprovider/1.0` directly over `/run/docker/plugins/op.sock`
-(`POST /Plugin.Activate`, `POST /SecretProvider.GetSecret`). The only direct
+(`POST /Plugin.Activate`, `POST /SecretProvider.GetSecret`), plus `POST /SecretProvider.Versions` and `GET /metrics` (see above). The only direct
 third-party dependency is the [1Password Go SDK](https://github.com/1password/onepassword-sdk-go);
 see [`third_party_licenses/`](third_party_licenses/) for its transitive dependencies.
 

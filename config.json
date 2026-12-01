@@ -56,6 +56,14 @@
       "value": "30s"
     },
     {
+      "name": "OP_STALE_IF_ERROR",
+      "description": "When 1Password is rate-limited or unreachable, serve the last value resolved for a secret instead of failing (never for reuse=false secrets). false fails instead",
+      "settable": [
+        "value"
+      ],
+      "value": "true"
+    },
+    {
       "name": "OP_LOG_LEVEL",
       "description": "DEBUG, INFO, WARN or ERROR",
       "settable": [
