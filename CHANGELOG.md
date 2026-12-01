@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Fixed
 
 - One missing item could use up the service account's rate limit and make every secret
@@ -71,6 +73,7 @@ All notable changes to this project are documented here. The format follows
   GitHub Release on tagged releases.
 - MIT license; third-party license notices for the SDK's transitive dependencies.
 
-[Unreleased]: https://github.com/andipunz/op-sa-secret-driver/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/andipunz/op-sa-secret-driver/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/andipunz/op-sa-secret-driver/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/andipunz/op-sa-secret-driver/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/andipunz/op-sa-secret-driver/releases/tag/v0.1.0
